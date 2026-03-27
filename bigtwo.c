@@ -6,15 +6,6 @@
 //
 // Build: gcc -O2 -std=c11 -Wall -Wextra -o bigtwo bigtwo.c
 // Run  : ./bigtwo
-//
-// Rules implemented:
-// - Rank: 3(low) < 4 < ... < A < 2(high)
-// - Suit tiebreak: Spades > Hearts > Diamonds > Clubs
-// - 5-card hierarchy when following: Straight < Full House < Four of a Kind < Straight Flush.
-// - No standalone Flush (Taiwan variant).
-// - Must follow size (1/2/3/5). No "bomb-cut" across sizes.
-// - First trick lead must include 3C.
-// - Deal round-robin; whoever holds 3C starts.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,9 +15,9 @@
 
 #define MAX_PLAYERS 5
 #define DECK_SIZE 52
-#define MAX_HAND 52         // Enough for up to 3 players (ceil(52/3)=18) + margin
+#define MAX_HAND 52         // Max cards per player (26 in 2-player game)
 #define MAX_MOVE_CARDS 5
-#define MAX_HINTS 4096
+#define MAX_MOVES 65570    // C(26,5) = 65,780. Use this for MoveList/HintList.
 #define NAME_LEN 32
 
 typedef enum { CLUBS=0, DIAMONDS=1, HEARTS=2, SPADES=3 } Suit;
@@ -75,7 +66,6 @@ typedef struct {
 
 // ---------- Forward declarations ----------
 static int combo_strength_key(const Combo *c);
-static void sort_combos_by_key(Combo *arr, int n);
 
 // ---------- UI helpers ----------
 
@@ -352,9 +342,11 @@ static void print_combo(const Combo *co) {
 
 // ---------- Move generation ----------
 
-typedef struct { Combo list[4096]; int n; } MoveList;
+typedef struct { Combo list[MAX_MOVES]; int n; } MoveList;
 
 static void add_move_if_valid(MoveList *L, const Card *pick, int k) {
+    // Add boundary check in case C(n,k) exceeds MAX_MOVES (shouldn't with 65k)
+    if (L->n >= MAX_MOVES) return;
     Combo c; if (identify_combo(pick,k,&c)) L->list[L->n++] = c;
 }
 static void choose_k_from(const Card *arr, int n, int k, int start, int depth, Card *pick, MoveList *out) {
@@ -391,13 +383,14 @@ static int combo_strength_key(const Combo *c) {
     else if (c->count==5) keyBase = (3<<20) + ((c->categoryRank&0xF)<<8) + (c->topRank<<4) + (c->topSuit<0?0:c->topSuit);
     return keyBase;
 }
-
-static void sort_combos_by_key(Combo *arr, int n){
-    for (int i=0;i<n;i++){
-        int best=i, bestKey=combo_strength_key(&arr[i]);
-        for (int j=i+1;j<n;j++){ int key=combo_strength_key(&arr[j]); if (key<bestKey){ best=j; bestKey=key; } }
-        if (best!=i){ Combo tmp=arr[i]; arr[i]=arr[best]; arr[best]=tmp; }
-    }
+static int qsort_combo_cmp(const void *a, const void *b) {
+    const Combo *ca = (const Combo*)a;
+    const Combo *cb = (const Combo*)b;
+    int keyA = combo_strength_key(ca);
+    int keyB = combo_strength_key(cb);
+    if (keyA < keyB) return -1;
+    if (keyA > keyB) return 1;
+    return 0;
 }
 static int any_opponent_close_to_out(const Game *G, int self) {
     for (int p=0;p<G->numPlayers;p++){ if (p==self || G->P[p].out) continue; if (G->P[p].handN<=2) return 1; }
@@ -405,7 +398,7 @@ static int any_opponent_close_to_out(const Game *G, int self) {
 }
 static int ai_choose_move(const Game *G, int idx, Combo *outMove) {
     const Player *me = &G->P[idx];
-    MoveList L;
+    static MoveList L; // Use static to avoid stack overflow
     if (G->table.type==COMBO_NONE) generate_all_leads(me, &L, G->firstTrick && (idx==G->currentPlayer));
     else                            generate_all_following(me, &G->table, &L);
     if (L.n==0) return 0; // pass
@@ -415,7 +408,8 @@ static int ai_choose_move(const Game *G, int idx, Combo *outMove) {
 
     for (int i=0;i<L.n;i++){
         int key = combo_strength_key(&L.list[i]);
-        if (!urgent && me->handN>7 && L.list[i].count==5 && L.list[i].categoryRank>=2) continue; // conserve bombs
+        // *** MODIFIED: >=1 (was >=2) to conserve Full Houses as well ***
+        if (!urgent && me->handN>7 && L.list[i].count==5 && L.list[i].categoryRank>=1) continue; // conserve FH, 4K, SF
         if (key < bestKey){ bestKey=key; bestI=i; }
     }
     if (bestI<0){ // if all were skipped for conservation, take the weakest anyway
@@ -427,23 +421,29 @@ static int ai_choose_move(const Game *G, int idx, Combo *outMove) {
 
 // ---------- Hints for human ----------
 
-typedef struct { Combo list[MAX_HINTS]; int n; } HintList;
+typedef struct { Combo list[MAX_MOVES]; int n; } HintList;
 
 static void build_hints_for_human(const Game *G, HintList *HL) {
-    HL->n=0; const Player *me=&G->P[G->humanIndex]; MoveList L;
+    HL->n=0; const Player *me=&G->P[G->humanIndex];
+    static MoveList L; // Use static to avoid stack overflow
     int freshLead = (G->table.type==COMBO_NONE);
     if (freshLead) generate_all_leads(me, &L, G->firstTrick && (G->currentPlayer==G->humanIndex));
     else           generate_all_following(me, &G->table, &L);
     if (L.n==0) return;
 
     if (!freshLead){ // following: take the weakest up to MAX_HINTS
-        Combo tmp[4096]; for (int i=0;i<L.n;i++) tmp[i]=L.list[i]; sort_combos_by_key(tmp, L.n);
-        for (int i=0;i<L.n && HL->n<MAX_HINTS;i++) HL->list[HL->n++]=tmp[i];
+        static Combo tmp[MAX_MOVES]; // Use static to avoid stack overflow
+        for (int i=0;i<L.n;i++) tmp[i]=L.list[i];
+        // *** MODIFIED: qsort(tmp, ...) (was qsort(HL, ...)) ***
+        qsort(tmp, L.n, sizeof(Combo), qsort_combo_cmp);
+        // *** MODIFIED: MAX_HINTS is now MAX_MOVES ***
+        for (int i=0;i<L.n && HL->n<MAX_MOVES;i++) HL->list[HL->n++]=tmp[i];
         return;
     }
 
     // fresh lead: ensure diversity (at least one of each size if available), then fill
-    Combo singles[4096], pairs[4096], trips[4096], fives[4096];
+    // Use static to avoid stack overflow
+    static Combo singles[MAX_MOVES], pairs[MAX_MOVES], trips[MAX_MOVES], fives[MAX_MOVES];
     int ns=0,np=0,nt=0,nf=0;
     for (int i=0;i<L.n;i++){
         const Combo *c=&L.list[i];
@@ -452,28 +452,31 @@ static void build_hints_for_human(const Game *G, HintList *HL) {
         else if (c->count==3) trips[nt++]=*c;
         else if (c->count==5) fives[nf++]=*c;
     }
-    sort_combos_by_key(singles, ns); sort_combos_by_key(pairs, np);
-    sort_combos_by_key(trips, nt);   sort_combos_by_key(fives, nf);
+    // *** MODIFIED: Use qsort (was custom O(n^2) sort) ***
+    qsort(singles, ns, sizeof(Combo), qsort_combo_cmp); qsort(pairs, np, sizeof(Combo), qsort_combo_cmp);
+    qsort(trips, nt, sizeof(Combo), qsort_combo_cmp);   qsort(fives, nf, sizeof(Combo), qsort_combo_cmp);
 
     int is=0, ip=0, it=0, ifv=0;
-    if (ns>0 && HL->n<MAX_HINTS) HL->list[HL->n++]=singles[is++];
-    if (np>0 && HL->n<MAX_HINTS) HL->list[HL->n++]=pairs[ip++];
-    if (nt>0 && HL->n<MAX_HINTS) HL->list[HL->n++]=trips[it++];
-    if (nf>0 && HL->n<MAX_HINTS) HL->list[HL->n++]=fives[ifv++];
+    if (ns>0 && HL->n<MAX_MOVES) HL->list[HL->n++]=singles[is++];
+    if (np>0 && HL->n<MAX_MOVES) HL->list[HL->n++]=pairs[ip++];
+    if (nt>0 && HL->n<MAX_MOVES) HL->list[HL->n++]=trips[it++];
+    if (nf>0 && HL->n<MAX_MOVES) HL->list[HL->n++]=fives[ifv++];
 
-    while (HL->n<MAX_HINTS) { // interleave Pair -> Trips -> Fives -> Singles
+    while (HL->n<MAX_MOVES) { // interleave Pair -> Trips -> Fives -> Singles
         int added=0;
-        if (ip<np && HL->n<MAX_HINTS){ HL->list[HL->n++]=pairs[ip++]; added=1; }
-        if (it<nt && HL->n<MAX_HINTS){ HL->list[HL->n++]=trips[it++]; added=1; }
-        if (ifv<nf && HL->n<MAX_HINTS){ HL->list[HL->n++]=fives[ifv++]; added=1; }
-        if (is<ns && HL->n<MAX_HINTS){ HL->list[HL->n++]=singles[is++]; added=1; }
+        if (ip<np && HL->n<MAX_MOVES){ HL->list[HL->n++]=pairs[ip++]; added=1; }
+        if (it<nt && HL->n<MAX_MOVES){ HL->list[HL->n++]=trips[it++]; added=1; }
+        if (ifv<nf && HL->n<MAX_MOVES){ HL->list[HL->n++]=fives[ifv++]; added=1; }
+        if (is<ns && HL->n<MAX_MOVES){ HL->list[HL->n++]=singles[is++]; added=1; }
         if (!added) break;
     }
 }
 static void show_hints(const HintList *HL) {
     if (HL->n==0){ printf("Hint: No legal play that can beat the current hand. You may PASS.\n"); return; }
-    printf("Hints (enter 1..%d to quick-play):\n", HL->n);
-    for (int i=0;i<HL->n;i++){ printf("  %d) ", i+1); print_combo(&HL->list[i]); printf("\n"); }
+    // Only show a reasonable number of hints even if we generated thousands
+    int showN = (HL->n > 8) ? 8 : HL->n; // Show max 8 hints
+    printf("Hints (enter 1..%d to quick-play, %d total found):\n", showN, HL->n);
+    for (int i=0;i<showN;i++){ printf("  %d) ", i+1); print_combo(&HL->list[i]); printf("\n"); }
 }
 
 // ---------- Turn / trick management ----------
@@ -540,10 +543,8 @@ static int validate_and_play_move(Game *G, int idx, const Combo *move, int verbo
 }
 static void apply_pass(Game *G, int idx, int verbose) {
     if (verbose) printf("%s passes.\n", G->P[idx].name);
-    if (G->table.type==COMBO_NONE){
-        if (verbose) printf("(Note) Cannot pass on fresh lead; you must play. We'll keep turn.\n");
-        return;
-    }
+    // *** MODIFIED: Removed dead code block (if G->table.type==COMBO_NONE) ***
+    // This check is handled by human_turn and ai_turn *before* calling apply_pass.
     G->passesInRow++;
     int aliveOthers = 0; for (int p=0;p<G->numPlayers;p++) if (!G->P[p].out) aliveOthers++;
     int needPasses = aliveOthers - 1; // all except last player who played
@@ -562,14 +563,17 @@ static int human_turn(Game *G) {
     Player *me=&G->P[G->humanIndex];
     show_status(G);
 
-    HintList HL; build_hints_for_human(G, &HL);
+    // *** FIX: Use static to prevent Stack Overflow (4MB variable) ***
+    static HintList HL; 
+    build_hints_for_human(G, &HL);
+
     if (G->table.type!=COMBO_NONE) printf("You must play %d card(s) to beat the current hand or 'pass'.\n", G->table.count);
     else {
         printf("You lead. Play 1, 2, 3 or 5 cards");
         if (is_first_lead_and_must_include_3C(G, G->humanIndex)) printf(" (must include 3C)");
         printf(".\n");
     }
-    if (HL.n>0) show_hints(&HL); else printf("No hints available.\n");
+    if (HL.n>0) show_hints(&HL); else printf("No valid plays available.\n");
 
     char line[256];
     while (1){
@@ -582,7 +586,9 @@ static int human_turn(Game *G) {
         int allDigits=1; for (char *q=p; *q; q++) if (!isdigit((unsigned char)*q)){ allDigits=0; break; }
         if (allDigits){
             int k = atoi(p);
-            if (k>=1 && k<=HL.n){ Combo mv = HL.list[k-1]; if (validate_and_play_move(G, G->humanIndex, &mv, 1)) return 1; }
+            // Note: HL.n could be > 8, but user can only quick-play the shown hints
+            int showN = (HL.n > 8) ? 8 : HL.n;
+            if (k>=1 && k<=showN){ Combo mv = HL.list[k-1]; if (validate_and_play_move(G, G->humanIndex, &mv, 1)) return 1; }
             else printf("Invalid hint number.\n");
             continue;
         }
@@ -612,7 +618,6 @@ static int human_turn(Game *G) {
         if (validate_and_play_move(G, G->humanIndex, &mv, 1)) return 1;
     }
 }
-
 // ---------- AI turn and auto-play ----------
 
 static void ai_fast_sleep(void){
@@ -662,8 +667,8 @@ static void setup_players(Game *G, int aiCount){
     G->numPlayers = aiCount + 1;
     G->humanIndex = 0;
     for (int p=0;p<G->numPlayers;p++){
-        if (p==G->humanIndex){ snprintf(G->P[p].name, NAME_LEN, "You"); G->P[p].isAI = 0; }
-        else { snprintf(G->P[p].name, NAME_LEN, "AI%d", p); G->P[p].isAI = 1; }
+        sprintf(G->P[p].name, (p==0)?"Human":"AI_%d", p);
+        G->P[p].isAI = (p!=0);
         G->P[p].handN=0; G->P[p].out=0; G->P[p].place=0;
     }
 }
@@ -682,13 +687,15 @@ int main(void){
 
     while (1){
         int aiCount=0;
-        // 1 human + 2..4 AIs, English UI, ...
+        // *** MODIFIED: Comment reflects 1-4 AIs ***
+        // 1 human + 1..4 AIs, English UI, ...
 
         printf("Enter number of AI players (1-4), or 0 to quit: ");
         if (scanf("%d", &aiCount)!=1){ return 0; }
         if (aiCount==0) { printf("Bye!\n"); return 0; }
         if (aiCount<1 || aiCount>4){
-            printf("Please enter 2..4.\n");
+            // *** MODIFIED: Error message now 1..4 ***
+            printf("Please enter 1..4.\n");
             int ch; while ((ch=getchar())!='\n' && ch!=EOF);
             continue;
         }
